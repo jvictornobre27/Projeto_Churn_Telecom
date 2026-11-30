@@ -125,8 +125,27 @@ def fit(X_tr, y_tr, X_va, y_va, config: XGBConfig = BASELINE, seed: int = cfg.SE
 
 
 def predict_proba(model, X) -> np.ndarray:
-    """Probabilidade de churn usando as árvores até a melhor iteração."""
-    return model.predict_proba(X, iteration_range=(0, int(model.best_iteration) + 1))[:, 1]
+    """Probabilidade de churn usando as árvores até a melhor iteração (todas, se não houve parada antecipada)."""
+    try:
+        n = int(model.best_iteration) + 1
+    except AttributeError:
+        return model.predict_proba(X)[:, 1]
+    return model.predict_proba(X, iteration_range=(0, n))[:, 1]
+
+
+def fit_fixo(X, y, config: XGBConfig, n_arvores: int, seed: int = cfg.SEED, device: str = "cpu"):
+    """Treina com número fixo de árvores, sem parada antecipada (usado no retreino do E4)."""
+    from xgboost import XGBClassifier
+
+    model = XGBClassifier(
+        objective="binary:logistic", eval_metric="logloss", tree_method="hist", device=device,
+        enable_categorical=True, n_estimators=int(n_arvores), learning_rate=config.learning_rate,
+        max_depth=config.max_depth, min_child_weight=config.min_child_weight,
+        subsample=config.subsample, colsample_bytree=config.colsample_bytree, gamma=config.gamma,
+        reg_lambda=config.reg_lambda, reg_alpha=config.reg_alpha, random_state=seed, n_jobs=-1,
+    )
+    model.fit(X, y, verbose=False)
+    return model
 
 
 def avaliar_configuracao(config: XGBConfig, variante: str, fold: int, seeds=(cfg.SEED,),
@@ -328,6 +347,117 @@ def etapa_final(config: XGBConfig, variante: str, etapa: str = "E3_final_4folds"
                 predicoes.salvar_predicoes(MODELO, etapa, variante, f, s)
         if bag:           # média das sementes como etapa própria: <etapa>_bag
             predicoes.registrar_bag(MODELO, variante, etapa, saidas, out_dir)
+    return df, saidas
+
+
+# E4: mais dados no modelo final
+# A validação serve para escolher a configuração e o número de árvores (parada antecipada). Depois
+# dessas escolhas ela pode virar dado de treino: o modelo final aprende com 75% da base em vez de 50%.
+# O teste continua fora de tudo.
+def _linhas(a, mascara):
+    return a[mascara].reset_index(drop=True) if hasattr(a, "iloc") else np.asarray(a)[mascara]
+
+
+def _juntar(a, b):
+    if hasattr(a, "iloc"):
+        return pd.concat([a, b], ignore_index=True)
+    return np.concatenate([np.asarray(a), np.asarray(b)])
+
+
+def _ids(fold: int, conjunto: str) -> pd.DataFrame:
+    ids = pd.read_csv(cfg.DATA_PROCESSED / "ids_origem.csv")
+    return ids[(ids["fold"] == fold) & (ids["conjunto"] == conjunto)].reset_index(drop=True)
+
+
+def curva_aprendizagem(config: XGBConfig, variante: str, fracoes=(0.25, 0.5, 0.75, 1.0),
+                       folds=tuple(range(1, cfg.K_FOLDS + 1)), seeds=(42, 43, 44), device: str = "cpu",
+                       seed_amostra: int = 0) -> pd.DataFrame:
+    """KS de validação (só clientes reais) treinando com uma fração dos clientes do treino.
+
+    As cópias de cada cliente vão junto com ele. As frações são encaixadas (os clientes de 25% estão
+    dentro dos de 50%, e assim por diante). A validação é sempre a mesma.
+    """
+    linhas = []
+    for f in folds:
+        d = load_xy(f, variante, ("treino", "validacao"))
+        (X_tr, y_tr), (X_va, y_va) = d["treino"], d["validacao"]
+        cli = _ids(f, "treino")["id_origem"].to_numpy()
+        real_va = ~_ids(f, "validacao")["repetido"].to_numpy(dtype=bool)
+        X_m, y_m = _linhas(X_va, real_va), _linhas(y_va, real_va)
+        ordem = np.random.default_rng(seed_amostra + f).permutation(np.unique(cli))
+        for frac in fracoes:
+            manter = np.isin(cli, ordem[: int(round(frac * len(ordem)))])
+            X_f, y_f = _linhas(X_tr, manter), _linhas(y_tr, manter)
+            for s in seeds:
+                r = fit(X_f, y_f, X_va, y_va, config, seed=s, device=device)
+                linhas.append({"fracao_treino": frac, "fold": f, "semente": s, "n_arvores": r.n_arvores,
+                               "ks_val": ks_score(y_m, predict_proba(r.model, X_m))})
+    return pd.DataFrame(linhas)
+
+
+def checar_retreino(config: XGBConfig, variante: str, folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                    seeds=(42, 43, 44), device: str = "cpu", seed_metades: int = 0) -> pd.DataFrame:
+    """Testa o retreino SEM usar o teste.
+
+    A validação de cada fold é dividida em duas metades por cliente (as cópias ficam do mesmo lado do
+    original). Uma metade faz o papel da validação (parada antecipada) e a outra o papel do teste (só
+    clientes reais). Compara o modelo treinado só no treino com o modelo retreinado em treino + metade
+    usada, com o mesmo número de árvores. Depois as metades trocam de papel.
+    """
+    linhas = []
+    for f in folds:
+        d = load_xy(f, variante, ("treino", "validacao"))
+        (X_tr, y_tr), (X_va, y_va) = d["treino"], d["validacao"]
+        ids_va = _ids(f, "validacao")
+        real = ~ids_va["repetido"].to_numpy(dtype=bool)
+        clientes = np.sort(ids_va["id_origem"].unique())
+        rng = np.random.default_rng(seed_metades)
+        em_a = ids_va["id_origem"].isin(rng.permutation(clientes)[: len(clientes) // 2]).to_numpy()
+        for nome, usada in (("A", em_a), ("B", ~em_a)):
+            medida = ~usada & real
+            X_u, y_u = _linhas(X_va, usada), _linhas(y_va, usada)
+            X_m, y_m = _linhas(X_va, medida), _linhas(y_va, medida)
+            X_j, y_j = _juntar(X_tr, X_u), _juntar(y_tr, y_u)
+            for s in seeds:
+                r = fit(X_tr, y_tr, X_u, y_u, config, seed=s, device=device)
+                m = fit_fixo(X_j, y_j, config, r.n_arvores, seed=s, device=device)
+                linhas.append({"fold": f, "metade_usada": nome, "semente": s, "n_arvores": r.n_arvores,
+                               "ks_so_treino": ks_score(y_m, predict_proba(r.model, X_m)),
+                               "ks_retreino": ks_score(y_m, predict_proba(m, X_m))})
+    t = pd.DataFrame(linhas)
+    t["ganho"] = t["ks_retreino"] - t["ks_so_treino"]
+    return t
+
+
+def etapa_retreino(config: XGBConfig, variante: str, etapa: str = "E4_retreino_4folds",
+                   folds=tuple(range(1, cfg.K_FOLDS + 1)), seeds=(42, 43, 44), device: str = "cpu",
+                   out_dir: Path = cfg.REPORTS_TABLES, salvar_pred: bool = True):
+    """Para cada fold e semente: parada antecipada na validação para achar o número de árvores, depois
+    retreino em treino + validação com esse número. Registra treino (treino + validação) e teste.
+    Não há KS de validação nesta etapa, porque a validação entrou no treino."""
+    from .metrics import save_results
+
+    frames, saidas = [], {}
+    for f in folds:
+        data = load_xy(f, variante, cfg.SET_NAMES)
+        (X_tr, y_tr), (X_va, y_va), (X_te, y_te) = data["treino"], data["validacao"], data["teste"]
+        X_tv, y_tv = _juntar(X_tr, X_va), _juntar(y_tr, y_va)
+        saidas[f] = {}
+        for s in seeds:
+            r = fit(X_tr, y_tr, X_va, y_va, config, seed=s, device=device)
+            m = fit_fixo(X_tv, y_tv, config, r.n_arvores, seed=s, device=device)
+            scores = {"treino": (y_tv, predict_proba(m, X_tv)), "teste": (y_te, predict_proba(m, X_te))}
+            hp = {**config_to_dict(config), "n_arvores": r.n_arvores}
+            frames.append(evaluate_sets(MODELO, variante, f, scores, hiperparametros=hp, etapa=etapa, semente=s,
+                                        obs="retreino em treino + validação com o número de árvores da parada antecipada"))
+            saidas[f][s] = {"model": m, "n_arvores": r.n_arvores, "scores": scores}
+    df = pd.concat(frames, ignore_index=True)
+    save_results(df, out_dir)
+    if salvar_pred:   # só o teste: a validação entrou no treino
+        from . import predicoes
+        for f, s in saidas.items():
+            predicoes.salvar_predicoes(MODELO, etapa, variante, f, {k: {"scores": {"teste": v["scores"]["teste"]}}
+                                                                   for k, v in s.items()})
     return df, saidas
 
 

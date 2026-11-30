@@ -490,8 +490,9 @@ def melhor_etapa(results: pd.DataFrame, etapas, fold: int = 1):
     return _melhor_etapa_mlp(results, etapas, fold=fold, modelo=MODELO)
 
 
-def etapa_final(config: STabConfig, etapa: str = "E3_final_3folds", folds=(1, 2, 3), seeds=(42, 43, 44),
-                device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES):
+def etapa_final(config: STabConfig, etapa: str = "E3_final_4folds", folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES,
+                salvar_pred: bool = True, bag: bool = True):
     """Retreina a configuração escolhida em cada fold e semente e registra tudo."""
     from .metrics import save_results
 
@@ -503,6 +504,13 @@ def etapa_final(config: STabConfig, etapa: str = "E3_final_3folds", folds=(1, 2,
         saidas[f] = s
     df = pd.concat(frames, ignore_index=True)
     save_results(df, out_dir)
+    if salvar_pred or bag:
+        from . import predicoes
+        if salvar_pred:   # probabilidades de validação/teste -> reports/predictions/ (ensembles, KS fora da amostra, IC)
+            for f, s in saidas.items():
+                predicoes.salvar_predicoes(MODELO, etapa, VARIANTE, f, s)
+        if bag:           # média das sementes como etapa própria: <etapa>_bag
+            predicoes.registrar_bag(MODELO, VARIANTE, etapa, saidas, out_dir)
     return df, saidas
 
 

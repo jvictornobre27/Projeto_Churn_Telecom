@@ -15,14 +15,14 @@ nativas do TabPFN), contexto com ou sem as cópias do oversampling, e nº de mem
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import config as cfg
-from .metrics import evaluate_sets
+from .metrics import evaluate_sets, ks_score
 from .preprocess import load_preprocessed
 
 MODELO = "tabpfn"
@@ -196,4 +196,84 @@ def etapa_final(config: TabPFNConfig, variante: str, etapa: str = "E4_final_4fol
                 predicoes.salvar_predicoes(MODELO, etapa, variante, f, s)
         if bag:           # média das sementes como etapa própria: <etapa>_bag
             predicoes.registrar_bag(MODELO, variante, etapa, saidas, out_dir)
+    return df, saidas
+
+
+# E5: contexto com treino + validação
+# A validação só serviu para escolher entre as etapas E0 a E3. Depois dessa escolha ela pode entrar no
+# contexto: o TabPFN passa a comparar cada cliente com 75% da base em vez de 50%. O teste continua fora.
+def _contexto(X, y, mascara_real, config: TabPFNConfig):
+    """Linhas que entram no contexto: só as reais se `sem_repeticao`, todas caso contrário."""
+    if config.sem_repeticao:
+        return np.asarray(X)[mascara_real], np.asarray(y)[mascara_real]
+    return np.asarray(X), np.asarray(y)
+
+
+def _ajustar(X_ctx, y_ctx, config: TabPFNConfig, seed: int, device, cat_idx):
+    model = criar_modelo(replace(config, sem_repeticao=False), seed, device or device_padrao(), cat_idx)
+    model.fit(X_ctx, y_ctx)
+    return model
+
+
+def checar_contexto_validacao(config: TabPFNConfig, variante: str, folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                              seeds=(42, 43, 44), device: str | None = None, seed_metades: int = 0) -> pd.DataFrame:
+    """Testa o E5 SEM usar o teste.
+
+    A validação de cada fold é dividida em duas metades por cliente. Uma metade entra no contexto junto
+    com o treino e a outra faz o papel do teste (só clientes reais). Compara com o contexto só de treino.
+    Depois as metades trocam de papel.
+    """
+    ids = pd.read_csv(cfg.DATA_PROCESSED / "ids_origem.csv")
+    linhas = []
+    for f in folds:
+        data, cat_idx = load_xy(f, variante, ("treino", "validacao"))
+        (X_tr, y_tr), (X_va, y_va) = data["treino"], data["validacao"]
+        X_tr, y_tr, X_va, y_va = X_tr.to_numpy(), np.asarray(y_tr), X_va.to_numpy(), np.asarray(y_va)
+        real_tr, real_va = mascara_originais(f, "treino"), mascara_originais(f, "validacao")
+        cli = ids[(ids["fold"] == f) & (ids["conjunto"] == "validacao")]["id_origem"].to_numpy()
+        rng = np.random.default_rng(seed_metades)
+        em_a = np.isin(cli, rng.permutation(np.unique(cli))[: len(np.unique(cli)) // 2])
+        X_c, y_c = _contexto(X_tr, y_tr, real_tr, config)
+        for nome, usada in (("A", em_a), ("B", ~em_a)):
+            X_u, y_u = _contexto(X_va[usada], y_va[usada], real_va[usada], config)
+            medida = ~usada & real_va
+            for s in seeds:
+                p1 = predict_proba(_ajustar(X_c, y_c, config, s, device, cat_idx), X_va[medida])
+                p2 = predict_proba(_ajustar(np.concatenate([X_c, X_u]), np.concatenate([y_c, y_u]),
+                                            config, s, device, cat_idx), X_va[medida])
+                linhas.append({"fold": f, "metade_usada": nome, "semente": s, "linhas_contexto": len(X_c) + len(X_u),
+                               "ks_so_treino": ks_score(y_va[medida], p1), "ks_treino_validacao": ks_score(y_va[medida], p2)})
+    t = pd.DataFrame(linhas)
+    t["ganho"] = t["ks_treino_validacao"] - t["ks_so_treino"]
+    return t
+
+
+def etapa_contexto_validacao(config: TabPFNConfig, variante: str, etapa: str = "E5_contexto_treino_validacao",
+                             folds=tuple(range(1, cfg.K_FOLDS + 1)), seeds=(42, 43, 44), device: str | None = None,
+                             out_dir: Path = cfg.REPORTS_TABLES, salvar_pred: bool = True):
+    """Contexto = treino + validação (só linhas reais, se `sem_repeticao`). Registra só o teste: a
+    validação está no contexto, e o KS de treino não tem significado para o TabPFN."""
+    from .metrics import save_results
+
+    frames, saidas = [], {}
+    for f in folds:
+        data, cat_idx = load_xy(f, variante, cfg.SET_NAMES)
+        (X_tr, y_tr), (X_va, y_va), (X_te, y_te) = data["treino"], data["validacao"], data["teste"]
+        X_a, y_a = _contexto(X_tr.to_numpy(), np.asarray(y_tr), mascara_originais(f, "treino"), config)
+        X_b, y_b = _contexto(X_va.to_numpy(), np.asarray(y_va), mascara_originais(f, "validacao"), config)
+        X_ctx, y_ctx = np.concatenate([X_a, X_b]), np.concatenate([y_a, y_b])
+        saidas[f] = {}
+        for s in seeds:
+            model = _ajustar(X_ctx, y_ctx, config, s, device, cat_idx)
+            scores = {"teste": (y_te, predict_proba(model, X_te))}
+            hp = {**config_to_dict(config), "linhas_contexto": len(X_ctx)}
+            frames.append(evaluate_sets(MODELO, variante, f, scores, hiperparametros=hp, etapa=etapa, semente=s,
+                                        obs="contexto com treino + validação"))
+            saidas[f][s] = {"model": model, "scores": scores}
+    df = pd.concat(frames, ignore_index=True)
+    save_results(df, out_dir)
+    if salvar_pred:
+        from . import predicoes
+        for f, s in saidas.items():
+            predicoes.salvar_predicoes(MODELO, etapa, variante, f, s)
     return df, saidas

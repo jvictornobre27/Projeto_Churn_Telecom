@@ -1,5 +1,5 @@
 {
-  "n_estimators": 32,
+  "n_estimators": 8,
   "sem_repeticao": true,
   "softmax_temperature": 0.9,
   "versao": "v2",
